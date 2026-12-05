@@ -17,6 +17,7 @@ import os
 import time
 import jwt  # from the PyJWT package
 import requests
+from urllib.parse import quote
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -25,6 +26,11 @@ GITHUB_APP_ID = os.getenv("GITHUB_APP_ID")
 PRIVATE_KEY_PATH = os.getenv("GITHUB_PRIVATE_KEY_PATH")
 
 GITHUB_API_BASE = "https://api.github.com"
+
+# Every network call gets a timeout. Without one, a stuck connection
+# would hang the background review forever.
+REQUEST_TIMEOUT = 30
+MAX_FILE_BYTES = 300_000  # skip files bigger than this when fetching context
 
 
 def _load_private_key():
@@ -64,7 +70,7 @@ def get_installation_token(installation_id):
         "Accept": "application/vnd.github+json",
     }
 
-    response = requests.post(url, headers=headers)
+    response = requests.post(url, headers=headers, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()  # raises an error if something went wrong
 
     return response.json()["token"]
@@ -83,7 +89,7 @@ def fetch_pr_files(owner, repo, pr_number, installation_token):
         "Accept": "application/vnd.github+json",
     }
 
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
     return response.json()
 
@@ -135,7 +141,7 @@ def post_pr_review(owner, repo, pr_number, installation_token, body, comments):
         "comments": comments,
     }
 
-    response = requests.post(url, headers=headers, json=payload)
+    response = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
     return response.json()
 
@@ -152,7 +158,64 @@ def post_pr_comment(owner, repo, pr_number, installation_token, body):
         "Accept": "application/vnd.github+json",
     }
 
-    response = requests.post(url, headers=headers, json={"body": body})
+    response = requests.post(url, headers=headers, json={"body": body}, timeout=REQUEST_TIMEOUT)
     response.raise_for_status()
 
     return response.json()
+
+
+def get_pr_head_sha(owner, repo, pr_number, installation_token):
+    """The newest commit on the PR. We read file contents at THIS commit
+    so the AI sees the new version of the code, not the old one."""
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}"
+    headers = {
+        "Authorization": f"Bearer {installation_token}",
+        "Accept": "application/vnd.github+json",
+    }
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()["head"]["sha"]
+
+
+def fetch_file_content(owner, repo, path, ref, installation_token):
+    """
+    Returns the text of one file at a given commit, or None if it can't be
+    used (missing, too big, or not text). Never raises: a missing context
+    file should downgrade that file to "diff only", not fail the review.
+    """
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(path, safe='/')}"
+    headers = {
+        "Authorization": f"Bearer {installation_token}",
+        # "raw" returns the file text directly instead of base64 JSON
+        "Accept": "application/vnd.github.raw+json",
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params={"ref": ref},
+                                timeout=REQUEST_TIMEOUT, stream=True)
+    except requests.RequestException:
+        return None
+
+    try:
+        if response.status_code != 200:
+            return None
+
+        declared = response.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > MAX_FILE_BYTES:
+            return None
+
+        chunks, size = [], 0
+        for chunk in response.iter_content(chunk_size=65536):
+            size += len(chunk)
+            if size > MAX_FILE_BYTES:
+                return None
+            chunks.append(chunk)
+    except requests.RequestException:
+        return None
+    finally:
+        response.close()
+
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        return None  # binary file

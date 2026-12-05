@@ -10,18 +10,26 @@ button (manual reviews) call the same function, so there is only one
 place to fix or improve it.
 """
 
+import threading
+
 from github_client import (
     get_installation_token,
     fetch_pr_files,
-    build_diff_text,
+    get_pr_head_sha,
+    fetch_file_content,
     post_pr_review,
     post_pr_comment,
 )
+from context_builder import build_review_context, scope_note_markdown
 from ai_reviewer import get_ai_review
 from diff_utils import build_line_to_position_map
 from persistence import save_review
 
 SEVERITY_EMOJI = {"critical": "🔴", "warning": "🟡", "suggestion": "🔵"}
+
+# Reviews run one at a time. If several PRs arrive together, the others wait
+# their turn instead of hitting the free-tier AI limits all at once.
+_REVIEW_LOCK = threading.Lock()
 
 
 def _build_inline_comments(review, files):
@@ -59,7 +67,7 @@ def _build_inline_comments(review, files):
     return inline_comments, unmapped_findings
 
 
-def _build_summary_body(review, unmapped_findings):
+def _build_summary_body(review, unmapped_findings, scope_note=""):
     body = (
         "## 🤖 AI Code Review\n\n"
         f"**Summary:** {review.get('plain_english_summary')}\n\n"
@@ -74,11 +82,20 @@ def _build_summary_body(review, unmapped_findings):
         for f in unmapped_findings:
             body += f"- **{f.get('file')}**: {f.get('issue')}\n"
 
+    if scope_note:
+        body += "\n\n" + scope_note
+
     return body
 
 
-def run_review_pipeline(owner, repo_name, installation_id, pr_number,
-                        pr_title, pr_author, post_to_github=True):
+def run_review_pipeline(*args, **kwargs):
+    """Runs one review at a time (see _REVIEW_LOCK). Arguments are those of _run_review."""
+    with _REVIEW_LOCK:
+        return _run_review(*args, **kwargs)
+
+
+def _run_review(owner, repo_name, installation_id, pr_number,
+                pr_title, pr_author, post_to_github=True):
     """
     Runs one full review. Returns a dict the caller can show or log:
         {"ok": True/False, "message": "...", "review_id": int or None}
@@ -91,20 +108,27 @@ def run_review_pipeline(owner, repo_name, installation_id, pr_number,
         installation_token = get_installation_token(installation_id)
 
         files = fetch_pr_files(owner, repo_name, pr_number, installation_token)
-        diff_text = build_diff_text(files)
+        head_sha = get_pr_head_sha(owner, repo_name, pr_number, installation_token)
 
-        if not diff_text:
+        # Decide what the AI reads: diffs + surrounding code, within budgets
+        bundle = build_review_context(
+            files,
+            fetch_file=lambda path: fetch_file_content(owner, repo_name, path, head_sha, installation_token),
+        )
+        scope = bundle["scope"]
+
+        if not bundle["diff_text"]:
             return {"ok": False, "review_id": None,
-                    "message": "No reviewable text changes found (e.g. binary files only)."}
+                    "message": "No reviewable text changes found (only lock files, images, or binary files)."}
 
-        review = get_ai_review(diff_text)
+        review = get_ai_review(bundle["diff_text"], bundle["context_text"])
         if review is None:
             return {"ok": False, "review_id": None,
                     "message": "The AI did not return a usable review. Try again in a moment."}
 
         if post_to_github:
             inline_comments, unmapped = _build_inline_comments(review, files)
-            summary_body = _build_summary_body(review, unmapped)
+            summary_body = _build_summary_body(review, unmapped, scope_note_markdown(scope))
 
             if inline_comments:
                 post_pr_review(owner, repo_name, pr_number, installation_token,
@@ -122,6 +146,7 @@ def run_review_pipeline(owner, repo_name, installation_id, pr_number,
             pr_title=pr_title,
             pr_author=pr_author,
             review_data=review,
+            scope=scope,
         )
         print(">> Review saved to database.")
 

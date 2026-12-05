@@ -189,6 +189,12 @@ details.older { border-top: 1px solid var(--border); }
 details.older summary { padding: 0.7rem 1rem; cursor: pointer; font-size: 0.9rem; color: var(--accent); }
 details.older table { border-top: 1px solid var(--border); }
 
+/* Review scope (what the AI did and didn't read) */
+details.scope { margin: 0.2rem 0 0.8rem; font-size: 0.85rem; }
+details.scope summary { cursor: pointer; color: var(--muted); }
+details.scope ul { margin: 0.5rem 0 0; padding-left: 1.2rem; }
+details.scope li { margin: 0.2rem 0; overflow-wrap: anywhere; }
+
 /* ---------- Pagination ---------- */
 .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 1rem; font-size: 0.92rem; }
 .pager .disabled { color: var(--muted); opacity: 0.5; }

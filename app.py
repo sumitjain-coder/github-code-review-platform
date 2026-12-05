@@ -12,6 +12,7 @@ The review logic itself lives in review_service.py.
 
 import os
 import hmac
+import threading
 import hashlib
 import json
 from datetime import datetime
@@ -19,7 +20,7 @@ from flask import Flask, request, jsonify, render_template, Response, abort
 from dotenv import load_dotenv
 from sqlalchemy import func
 
-from database import db
+from database import db, ensure_schema
 from models import Repository, PullRequest, Review, ReviewFinding
 from review_service import run_review_pipeline
 
@@ -35,6 +36,7 @@ db.init_app(app)
 
 with app.app_context():
     db.create_all()  # only creates tables that don't exist yet
+    ensure_schema()  # adds newer columns to tables that already exist
 
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD")
@@ -92,6 +94,21 @@ def verify_signature(payload_body, signature_header):
     return hmac.compare_digest(expected_signature, signature_header)
 
 
+def _review_in_background(**review_args):
+    """
+    Runs a review on a separate thread so the webhook can answer GitHub
+    immediately (GitHub gives up on deliveries that take ~10 seconds).
+    A background thread has no Flask app context by default, and the
+    database needs one, so we open one here.
+    """
+    with app.app_context():
+        try:
+            result = run_review_pipeline(**review_args)
+            print(f">> {result['message']}")
+        except Exception as e:
+            print(f">> Background review crashed: {e}")
+
+
 @app.route("/webhook", methods=["POST"])
 def webhook():
     signature_header = request.headers.get("X-Hub-Signature-256")
@@ -118,24 +135,27 @@ def webhook():
         print(f"Author: {pr.get('user', {}).get('login')}")
 
         if action in ("opened", "synchronize"):
-            print(">> Fetching diff and generating AI review...")
-            result = run_review_pipeline(
-                owner=repo.get("owner", {}).get("login"),
-                repo_name=repo.get("name"),
-                installation_id=payload.get("installation", {}).get("id"),
-                pr_number=pr.get("number"),
-                pr_title=pr.get("title"),
-                pr_author=pr.get("user", {}).get("login"),
-                post_to_github=True,
-            )
-            print(f">> {result['message']}")
+            print(">> Review queued — running in the background.")
+            threading.Thread(
+                target=_review_in_background,
+                kwargs=dict(
+                    owner=repo.get("owner", {}).get("login"),
+                    repo_name=repo.get("name"),
+                    installation_id=payload.get("installation", {}).get("id"),
+                    pr_number=pr.get("number"),
+                    pr_title=pr.get("title"),
+                    pr_author=pr.get("user", {}).get("login"),
+                    post_to_github=True,
+                ),
+                daemon=True,
+            ).start()
         else:
             print(f">> Ignoring action '{action}' for now.")
     else:
         print("Not a pull_request event — ignoring.")
         print(json.dumps(payload, indent=2)[:500])
 
-    # Always 200: the event was received fine even if our review failed.
+    # Answer right away: the review itself continues in the background.
     return jsonify({"status": "received"}), 200
 
 
@@ -262,6 +282,13 @@ def review_page(pr_id):
     if selected is None and history:
         selected = history[0]
 
+    scope = None
+    if selected and selected.scope_json:
+        try:
+            scope = json.loads(selected.scope_json)
+        except ValueError:
+            scope = None
+
     finding_counts = {}
     if history:
         finding_counts = dict(
@@ -287,6 +314,7 @@ def review_page(pr_id):
         history=history,
         total_reviews=total_reviews,
         finding_counts=finding_counts,
+        scope=scope,
     )
 
 
@@ -318,4 +346,7 @@ def health_check():
 
 
 if __name__ == "__main__":
-    app.run(port=5000, debug=True)
+    # macOS reserves port 5000 for AirPlay Receiver, which answers
+    # requests with "403 Forbidden" before they ever reach Flask.
+    # 5001 avoids the clash. Override with PORT in .env if needed.
+    app.run(port=int(os.getenv("PORT", "5001")), debug=True)

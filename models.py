@@ -51,6 +51,7 @@ class Review(db.Model):
     plain_english_summary = db.Column(db.Text)
     impact_summary = db.Column(db.Text)
     raw_llm_response = db.Column(db.Text)  # full JSON, kept for debugging/audit
+    scope_json = db.Column(db.Text)  # what the AI did / didn't look at (Phase 7a)
 
     findings = db.relationship("ReviewFinding", backref="review", lazy=True)
 

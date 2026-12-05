@@ -42,6 +42,24 @@
     {% if total_reviews > 1 %}· {{ total_reviews }} reviews in history{% endif %}
   </p>
 
+  {% if scope %}
+    {% set analysed = scope.full|length + scope.windowed|length %}
+    {% set not_reviewed = scope.skipped|length + scope.not_reviewed|length %}
+    <details class="scope">
+      <summary>
+        Review scope: {{ analysed }} file{{ '' if analysed == 1 else 's' }} read with surrounding code
+        {% if scope.diff_only %}· {{ scope.diff_only|length }} from the changes only{% endif %}
+        {% if not_reviewed %}· {{ not_reviewed }} not reviewed{% endif %}
+      </summary>
+      <ul>
+        {% for name in scope.full %}<li><code>{{ name }}</code> <span class="muted">full file</span></li>{% endfor %}
+        {% for name in scope.windowed %}<li><code>{{ name }}</code> <span class="muted">lines around the changes</span></li>{% endfor %}
+        {% for name in scope.diff_only %}<li><code>{{ name }}</code> <span class="muted">changes only</span></li>{% endfor %}
+        {% for item in scope.skipped + scope.not_reviewed %}<li><code>{{ item.file }}</code> <span class="muted">not reviewed: {{ item.reason }}</span></li>{% endfor %}
+      </ul>
+    </details>
+  {% endif %}
+
   <section class="explain-grid">
     <div class="card explain">
       <h2>📖 What does this change do?</h2>
