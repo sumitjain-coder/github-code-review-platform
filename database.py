@@ -15,12 +15,14 @@ db = SQLAlchemy()
 def ensure_schema():
     """
     db.create_all() only creates MISSING tables; it never adds columns to
-    tables that already exist. Phase 7a added reviews.scope_json, so we add
-    it here if an older database doesn't have it yet. Real projects use a
+    tables that already exist. Phases 7a/7b added reviews.scope_json and
+    reviews.impact_json, so we add them here if an older database lacks them. Real projects use a
     migration tool (Alembic / Flask-Migrate) for this. Call inside an app context.
     """
+    new_columns = {"scope_json": "TEXT NULL", "impact_json": "TEXT NULL"}
     existing = {col["name"] for col in inspect(db.engine).get_columns("reviews")}
-    if "scope_json" not in existing:
-        with db.engine.begin() as connection:
-            connection.execute(text("ALTER TABLE reviews ADD COLUMN scope_json TEXT NULL"))
-        print(">> Database updated: added column reviews.scope_json")
+    for column, definition in new_columns.items():
+        if column not in existing:
+            with db.engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE reviews ADD COLUMN {column} {definition}"))
+            print(f">> Database updated: added column reviews.{column}")

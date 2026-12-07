@@ -21,7 +21,7 @@ def get_or_create_repository(owner, name, installation_id):
     return repo
 
 
-def save_review(owner, repo_name, installation_id, pr_number, pr_title, pr_author, review_data, scope=None):
+def save_review(owner, repo_name, installation_id, pr_number, pr_title, pr_author, review_data, scope=None, impact=None):
     """
     Saves a full review (and all its findings) to the database.
     review_data is the dict returned by get_ai_review() in ai_reviewer.py.
@@ -51,6 +51,7 @@ def save_review(owner, repo_name, installation_id, pr_number, pr_title, pr_autho
         impact_summary=review_data.get("impact_summary"),
         raw_llm_response=str(review_data),
         scope_json=json.dumps(scope) if scope else None,
+        impact_json=json.dumps(impact) if impact else None,
     )
     db.session.add(review)
     db.session.commit()  # commit now so review.id exists for findings below

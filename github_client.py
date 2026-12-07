@@ -13,7 +13,9 @@ Concepts used here (see Phase 3 study notes):
    installed on. This is what we actually use for real API calls.
 """
 
+import io
 import os
+import tarfile
 import time
 import jwt  # from the PyJWT package
 import requests
@@ -31,6 +33,15 @@ GITHUB_API_BASE = "https://api.github.com"
 # would hang the background review forever.
 REQUEST_TIMEOUT = 30
 MAX_FILE_BYTES = 300_000  # skip files bigger than this when fetching context
+MAX_PR_FILE_PAGES = 5     # 5 pages x 100 = at most 500 changed files per PR
+
+# Limits for downloading a repository snapshot (Phase 7b)
+MAX_SNAPSHOT_DOWNLOAD_BYTES = 30_000_000   # compressed size
+MAX_SNAPSHOT_UNPACKED_BYTES = 200_000_000  # protects against 'decompression bombs'
+MAX_SNAPSHOT_TEXT_BYTES = 20_000_000       # source text we keep in memory
+MAX_SNAPSHOT_FILE_BYTES = 200_000          # skip individual files bigger than this
+MAX_SNAPSHOT_MEMBERS = 50_000
+MAX_SNAPSHOT_SECONDS = 60
 
 
 def _load_private_key():
@@ -89,9 +100,18 @@ def fetch_pr_files(owner, repo, pr_number, installation_token):
         "Accept": "application/vnd.github+json",
     }
 
-    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-    return response.json()
+    # GitHub returns only 30 files per request unless asked for more, so
+    # we page through the results (100 at a time, up to 500 files).
+    files = []
+    for page in range(1, MAX_PR_FILE_PAGES + 1):
+        response = requests.get(url, headers=headers, params={"per_page": 100, "page": page},
+                                timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        batch = response.json()
+        files.extend(batch)
+        if len(batch) < 100:
+            break
+    return files
 
 
 def build_diff_text(files):
@@ -219,3 +239,118 @@ def fetch_file_content(owner, repo, path, ref, installation_token):
         return b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError:
         return None  # binary file
+
+
+# ---------------------------------------------------------------
+# Repository snapshot (Phase 7b)
+# ---------------------------------------------------------------
+class _SnapshotLimit(Exception):
+    """Raised when the repository is too big/slow to scan in full."""
+
+
+class _LimitedStream(io.RawIOBase):
+    """
+    Wraps the downloaded bytes so tarfile can read them as a stream,
+    while enforcing a size cap and a time limit as data arrives.
+    """
+
+    def __init__(self, chunks, max_bytes, deadline):
+        self._chunks = iter(chunks)
+        self._buffer = b""
+        self._max_bytes = max_bytes
+        self._deadline = deadline
+        self._total = 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, target):
+        while not self._buffer:
+            if time.monotonic() > self._deadline:
+                raise _SnapshotLimit("the download took too long")
+            try:
+                self._buffer = next(self._chunks)
+            except StopIteration:
+                return 0
+            self._total += len(self._buffer)
+            if self._total > self._max_bytes:
+                raise _SnapshotLimit("the repository is too large to download in full")
+        size = min(len(target), len(self._buffer))
+        target[:size] = self._buffer[:size]
+        self._buffer = self._buffer[size:]
+        return size
+
+
+def download_repo_snapshot(owner, repo, ref, installation_token, want_file):
+    """
+    Downloads the whole repository at one commit as a single .tar.gz and
+    reads the text files we care about straight from memory. One request
+    instead of hundreds. Nothing is written to disk, so a hostile archive
+    can't plant files on our machine.
+
+    want_file(path) decides which files to keep.
+    Returns {"ok": bool, "files": {path: text}, "partial": bool, "reason": str or None}.
+    "partial" means a size/time limit stopped us early, so the search is incomplete.
+    """
+    result = {"ok": False, "files": {}, "partial": False, "reason": None}
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/tarball/{quote(ref, safe='')}"
+    headers = {
+        "Authorization": f"Bearer {installation_token}",
+        "Accept": "application/vnd.github+json",
+    }
+
+    try:
+        response = requests.get(url, headers=headers, stream=True, timeout=REQUEST_TIMEOUT)
+    except requests.RequestException:
+        result["reason"] = "the repository could not be downloaded"
+        return result
+
+    try:
+        if response.status_code != 200:
+            result["reason"] = f"GitHub refused the repository download (status {response.status_code})"
+            return result
+
+        stream = _LimitedStream(
+            response.iter_content(chunk_size=65536),
+            MAX_SNAPSHOT_DOWNLOAD_BYTES,
+            time.monotonic() + MAX_SNAPSHOT_SECONDS,
+        )
+        members = unpacked = text_bytes = 0
+
+        try:
+            with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+                for member in archive:
+                    members += 1
+                    unpacked += max(member.size, 0)
+                    if members > MAX_SNAPSHOT_MEMBERS or unpacked > MAX_SNAPSHOT_UNPACKED_BYTES:
+                        raise _SnapshotLimit("the repository is very large")
+
+                    if not member.isfile() or member.size > MAX_SNAPSHOT_FILE_BYTES:
+                        continue
+
+                    # GitHub wraps everything in one top folder ("owner-repo-sha/"); drop it
+                    path = member.name.split("/", 1)[1] if "/" in member.name else member.name
+                    if not want_file(path):
+                        continue
+                    if text_bytes + member.size > MAX_SNAPSHOT_TEXT_BYTES:
+                        raise _SnapshotLimit("the repository has more source code than we search at once")
+
+                    data = archive.extractfile(member).read()
+                    try:
+                        result["files"][path] = data.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue  # not a text file
+                    text_bytes += len(data)
+        except _SnapshotLimit as limit:
+            result["partial"] = True
+            result["reason"] = str(limit)
+        except Exception:
+            result["partial"] = True
+            result["reason"] = "the download was interrupted"
+    finally:
+        response.close()
+
+    result["ok"] = bool(result["files"])
+    if not result["ok"] and not result["reason"]:
+        result["reason"] = "no searchable source files were found"
+    return result

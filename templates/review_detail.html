@@ -71,6 +71,49 @@
     </div>
   </section>
 
+  {% if impact %}
+    {% if impact.available and impact.symbols %}
+      <section>
+        <h2>🔗 What else this change could affect</h2>
+        <p class="muted small">These functions or classes were changed. Other code that uses them may be affected.</p>
+        <div class="card table-card impact">
+          {% for s in impact.symbols %}
+            {% set notable = s.usage_count > 0 or s.kind in ('removed', 'signature_changed') %}
+            <details{% if notable %} open{% endif %}>
+              <summary>
+                <code>{{ s.name }}</code>
+                {% if s.kind == 'removed' %}<span class="badge sev-critical">removed or renamed</span>
+                {% elif s.kind == 'signature_changed' %}<span class="badge sev-warning">parameters changed</span>
+                {% else %}<span class="badge status-ok">changed</span>{% endif %}
+                <span class="muted small">
+                  {% if s.usage_count == 0 %}not used anywhere else
+                  {% else %}used in {{ s.usage_count }} other place{{ '' if s.usage_count == 1 else 's' }}{% endif %}
+                </span>
+              </summary>
+              <ul>
+                {% if s.kind == 'signature_changed' %}
+                  <li class="muted">Parameters: was <code>({{ s.old_params }})</code>, now <code>({{ s.new_params }})</code></li>
+                {% endif %}
+                {% for u in s.usages %}
+                  <li><code>{{ u.file }}:{{ u.line }}</code> <span class="muted">{{ u.text }}</span></li>
+                {% endfor %}
+                {% if s.usage_count > s.usages|length %}
+                  <li class="muted">…and {{ s.usage_count - s.usages|length }} more</li>
+                {% endif %}
+              </ul>
+            </details>
+          {% endfor %}
+        </div>
+        <p class="muted small">
+          Found by searching {{ impact.searched_files }} file{{ '' if impact.searched_files == 1 else 's' }} for these names, so a match can occasionally be unrelated code.
+          {% if impact.partial %}{{ impact.note }}{% endif %}
+        </p>
+      </section>
+    {% elif not impact.available %}
+      <p class="muted small">Impact analysis wasn’t available for this review: {{ impact.note }}</p>
+    {% endif %}
+  {% endif %}
+
   <section>
     <h2>Things the AI found</h2>
 

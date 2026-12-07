@@ -289,6 +289,13 @@ def review_page(pr_id):
         except ValueError:
             scope = None
 
+    impact = None
+    if selected and selected.impact_json:
+        try:
+            impact = json.loads(selected.impact_json)
+        except ValueError:
+            impact = None
+
     finding_counts = {}
     if history:
         finding_counts = dict(
@@ -315,6 +322,7 @@ def review_page(pr_id):
         total_reviews=total_reviews,
         finding_counts=finding_counts,
         scope=scope,
+        impact=impact,
     )
 
 
