@@ -6,10 +6,13 @@ and app.py will both use. Keeping this separate avoids a common
 Flask/SQLAlchemy tangle called "circular imports."
 """
 
+import logging
+
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, text
 
 db = SQLAlchemy()
+log = logging.getLogger("veriflow.database")
 
 
 def ensure_schema():
@@ -25,4 +28,4 @@ def ensure_schema():
         if column not in existing:
             with db.engine.begin() as connection:
                 connection.execute(text(f"ALTER TABLE reviews ADD COLUMN {column} {definition}"))
-            print(f">> Database updated: added column reviews.{column}")
+            log.info("database updated: added column reviews.%s", column)

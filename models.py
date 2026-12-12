@@ -68,3 +68,63 @@ class ReviewFinding(db.Model):
     issue = db.Column(db.Text)
     why_it_matters = db.Column(db.Text)
     suggested_fix = db.Column(db.Text)
+
+
+# ---------------------------------------------------------------
+# Phase 8a: accounts, login protection, and the review queue
+# (all three are NEW tables, so db.create_all() adds them automatically)
+# ---------------------------------------------------------------
+class User(db.Model):
+    __tablename__ = "users"
+
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(64), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)   # never the password itself
+    role = db.Column(db.String(20), nullable=False, default="member")  # "admin" or "member"
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    must_change_password = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    last_login_at = db.Column(db.DateTime)
+
+    @property
+    def is_admin(self):
+        return self.role == "admin"
+
+
+class LoginAttempt(db.Model):
+    """One row per FAILED login. Counting recent rows is how we slow down password guessing."""
+    __tablename__ = "login_attempts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(64), index=True)
+    ip = db.Column(db.String(64), index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+
+class ReviewJob(db.Model):
+    """
+    One row = one review waiting to run (or already run). Because the queue
+    lives in the database, a server restart doesn't lose pending reviews.
+    Status flow: queued -> running -> done | failed | skipped
+    """
+    __tablename__ = "review_jobs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    delivery_id = db.Column(db.String(64), unique=True)   # GitHub's unique id per delivery; stops duplicates
+    source = db.Column(db.String(20), nullable=False)      # "webhook" or "rerun"
+    owner = db.Column(db.String(255), nullable=False)
+    repo_name = db.Column(db.String(255), nullable=False)
+    installation_id = db.Column(db.String(255), nullable=False)
+    pr_number = db.Column(db.Integer, nullable=False)
+    pr_title = db.Column(db.String(500))
+    pr_author = db.Column(db.String(255))
+    post_to_github = db.Column(db.Boolean, nullable=False, default=True)
+    requested_by = db.Column(db.String(64))                # dashboard user for re-runs
+    status = db.Column(db.String(20), nullable=False, default="queued", index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    worker = db.Column(db.String(100))
+    message = db.Column(db.Text)
+    review_id = db.Column(db.Integer)                      # the review this job produced
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    started_at = db.Column(db.DateTime)
+    finished_at = db.Column(db.DateTime)

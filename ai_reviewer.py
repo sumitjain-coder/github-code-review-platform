@@ -7,13 +7,21 @@ app (the webhook handler, later a "re-run review" button, etc.)
 can call get_ai_review(diff_text) and get back structured JSON.
 """
 
-import os
 import json
+import logging
+import os
+import threading
 import time
+
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
+
+import settings
 
 load_dotenv()
+
+log = logging.getLogger("veriflow.ai")
 
 api_key = os.getenv("GEMINI_API_KEY")
 
@@ -22,7 +30,12 @@ if not api_key:
         "GEMINI_API_KEY is missing from .env — the AI reviewer can't run without it."
     )
 
-client = genai.Client(api_key=api_key)
+# Every request gets a deadline (the SDK takes milliseconds). Without one, a
+# stuck connection could hold up the review queue forever.
+client = genai.Client(
+    api_key=api_key,
+    http_options=types.HttpOptions(timeout=settings.GEMINI_TIMEOUT_SECONDS * 1000),
+)
 
 # NOTE: Google periodically retires older free-tier model names.
 # If you see a "model not found / no longer available" error,
@@ -35,36 +48,61 @@ MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 5
 
 
+def _run_with_deadline(function, seconds):
+    """
+    Runs function() but gives up waiting after `seconds`. The SDK's own timeout
+    covers most hangs; this is the safety net for the rest (for example a
+    response that trickles in forever). A stuck call can't be killed, so it is
+    left to finish on a background thread that no longer matters.
+    """
+    outcome = {}
+
+    def target():
+        try:
+            outcome["value"] = function()
+        except BaseException as error:  # handed back to the caller below
+            outcome["error"] = error
+
+    thread = threading.Thread(target=target, name="gemini-call", daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        raise TimeoutError(f"Gemini did not answer within {seconds} seconds")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def _is_temporary(error):
+    """Overloaded servers and timeouts are worth another try; bad requests are not."""
+    text = f"{type(error).__name__} {error}".lower()
+    return any(word in text for word in ("503", "unavailable", "overloaded", "timeout", "timed out", "429", "resource_exhausted"))
+
+
 def _call_gemini_with_retry(prompt):
     """
-    Calls Gemini, automatically retrying a few times if the failure
-    looks temporary (like a 503 "server overloaded" error) rather
-    than a real problem with our request. Returns the raw text
-    response, or None if every attempt failed.
+    Calls Gemini, retrying a few times when the failure looks temporary
+    (overloaded, timed out, rate limited). Returns the raw text response,
+    or None if every attempt failed.
     """
+    deadline = settings.GEMINI_TIMEOUT_SECONDS + 15  # a little longer than the SDK's own timeout
+
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=prompt,
+            response = _run_with_deadline(
+                lambda: client.models.generate_content(model=MODEL_NAME, contents=prompt),
+                deadline,
             )
             return response.text.strip()
 
-        except Exception as e:
-            error_text = str(e)
-            is_temporary_error = "503" in error_text or "UNAVAILABLE" in error_text
-
-            if is_temporary_error and attempt < MAX_RETRIES:
-                print(
-                    f"Gemini is temporarily overloaded (attempt {attempt}/{MAX_RETRIES}). "
-                    f"Retrying in {RETRY_DELAY_SECONDS} seconds..."
-                )
+        except Exception as error:
+            if _is_temporary(error) and attempt < MAX_RETRIES:
+                log.warning("Gemini temporarily unavailable (attempt %s/%s): %s. Retrying in %ss",
+                            attempt, MAX_RETRIES, type(error).__name__, RETRY_DELAY_SECONDS)
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
 
-            # Either it's not a temporary error, or we're out of
-            # retries — give up and let the caller handle it.
-            print(f"Gemini call failed permanently: {error_text}")
+            log.error("Gemini call failed after %s attempt(s): %s: %s", attempt, type(error).__name__, error)
             return None
 
 
@@ -171,8 +209,7 @@ Rules:
     try:
         return json.loads(raw_text)
     except json.JSONDecodeError:
-        print("AI did not return valid JSON. Raw response was:")
-        print(raw_text)
+        log.error("AI did not return valid JSON (first 300 characters): %r", raw_text[:300])
         return None
 
 

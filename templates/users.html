@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Users · VeriFlow{% endblock %}
+
+{% block content %}
+<h1>Users</h1>
+<p class="muted">Only admins see this page. There is no public sign-up: you create each account here and share a temporary password, which the person must change at first sign-in.</p>
+
+{% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
+
+{% if new_credentials %}
+  <div class="card credentials">
+    <h2>Account {{ new_credentials.what }}</h2>
+    <p>Give these to <strong>{{ new_credentials.username }}</strong> now. <strong>The password is shown only once.</strong></p>
+    <p><span class="muted">Username</span> &nbsp; <code>{{ new_credentials.username }}</code></p>
+    <p><span class="muted">Temporary password</span> &nbsp; <code>{{ new_credentials.password }}</code></p>
+  </div>
+{% endif %}
+
+<div class="card table-card">
+  <table>
+    <thead>
+      <tr><th>Username</th><th>Role</th><th>Status</th><th class="hide-sm">Last sign-in</th><th>Actions</th></tr>
+    </thead>
+    <tbody>
+      {% for u in users %}
+        <tr>
+          <td>{{ u.username }}{% if u.id == current_user.id %} <span class="muted small">(you)</span>{% endif %}</td>
+          <td>{{ u.role }}</td>
+          <td>
+            {% if not u.is_active %}<span class="badge sev-critical">Disabled</span>
+            {% elif u.must_change_password %}<span class="badge status-pending">Temporary password</span>
+            {% else %}<span class="badge status-ok">Active</span>{% endif %}
+          </td>
+          <td class="muted hide-sm">{% if u.last_login_at %}{{ u.last_login_at.strftime('%d %b %Y, %H:%M') }} UTC{% else %}never{% endif %}</td>
+          <td>
+            {% if u.id != current_user.id %}
+              <div class="actions">
+                <form class="inline-form" method="post" action="{{ url_for('auth.reset_user_password', user_id=u.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="btn btn-quiet btn-small">Reset password</button>
+                </form>
+                <form class="inline-form" method="post" action="{{ url_for('auth.toggle_user', user_id=u.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="btn btn-quiet btn-small">{{ 'Disable' if u.is_active else 'Enable' }}</button>
+                </form>
+              </div>
+            {% else %}<span class="muted small">—</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<section>
+  <h2>Add a user</h2>
+  <form class="card form inline-fields" method="post" action="{{ url_for('auth.create_user') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div>
+      <label for="new-username">Username</label>
+      <input id="new-username" name="username" type="text" autocapitalize="none" spellcheck="false"
+             minlength="3" maxlength="32" required>
+    </div>
+    <div>
+      <label for="new-role">Role</label>
+      <select id="new-role" name="role">
+        <option value="member">Member (view and re-run)</option>
+        <option value="admin">Admin (also manages users)</option>
+      </select>
+    </div>
+    <button type="submit" class="btn">Create account</button>
+  </form>
+</section>
+{% endblock %}

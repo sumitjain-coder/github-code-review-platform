@@ -10,7 +10,7 @@ button (manual reviews) call the same function, so there is only one
 place to fix or improve it.
 """
 
-import threading
+import logging
 
 from github_client import (
     get_installation_token,
@@ -36,9 +36,7 @@ from persistence import save_review
 
 SEVERITY_EMOJI = {"critical": "🔴", "warning": "🟡", "suggestion": "🔵"}
 
-# Reviews run one at a time. If several PRs arrive together, the others wait
-# their turn instead of hitting the free-tier AI limits all at once.
-_REVIEW_LOCK = threading.Lock()
+log = logging.getLogger("veriflow.review")
 
 
 def _build_inline_comments(review, files):
@@ -90,8 +88,8 @@ def _analyze_impact_safely(owner, repo_name, head_sha, installation_token, files
         if not snapshot["ok"]:
             return unavailable(f"Could not search the repository: {snapshot['reason']}.")
         return analyze_impact(files, snapshot)
-    except Exception as e:
-        print(f">> Impact analysis failed (review continues without it): {e}")
+    except Exception:
+        log.exception("impact analysis failed (the review continues without it)")
         return unavailable("Could not search the repository.")
 
 
@@ -130,14 +128,8 @@ def _build_summary_body(review, unmapped_findings, scope_note="", impact_note=""
     return body
 
 
-def run_review_pipeline(*args, **kwargs):
-    """Runs one review at a time (see _REVIEW_LOCK). Arguments are those of _run_review."""
-    with _REVIEW_LOCK:
-        return _run_review(*args, **kwargs)
-
-
-def _run_review(owner, repo_name, installation_id, pr_number,
-                pr_title, pr_author, post_to_github=True):
+def run_review_pipeline(owner, repo_name, installation_id, pr_number,
+                        pr_title, pr_author, post_to_github=True):
     """
     Runs one full review. Returns a dict the caller can show or log:
         {"ok": True/False, "message": "...", "review_id": int or None}
@@ -182,10 +174,10 @@ def _run_review(owner, repo_name, installation_id, pr_number,
             if inline_comments:
                 post_pr_review(owner, repo_name, pr_number, installation_token,
                                summary_body, inline_comments)
-                print(f">> Review posted with {len(inline_comments)} inline comment(s).")
+                log.info("review posted on %s/%s#%s with %s inline comment(s)", owner, repo_name, pr_number, len(inline_comments))
             else:
                 post_pr_comment(owner, repo_name, pr_number, installation_token, summary_body)
-                print(">> Summary comment posted (no inline comments this time).")
+                log.info("summary comment posted on %s/%s#%s (no inline comments)", owner, repo_name, pr_number)
 
         saved = save_review(
             owner=owner,
@@ -198,10 +190,10 @@ def _run_review(owner, repo_name, installation_id, pr_number,
             scope=scope,
             impact=impact,
         )
-        print(">> Review saved to database.")
+        log.info("review saved review_id=%s for %s/%s#%s", saved.id, owner, repo_name, pr_number)
 
         return {"ok": True, "review_id": saved.id, "message": "Review completed."}
 
     except Exception as e:
-        print(f">> Something went wrong during the review process: {e}")
+        log.exception("review failed for %s/%s#%s", owner, repo_name, pr_number)
         return {"ok": False, "review_id": None, "message": f"Review failed: {e}"}

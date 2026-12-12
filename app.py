@@ -1,162 +1,186 @@
 """
-VERIFLOW — FLASK APP: WEBHOOK RECEIVER + DASHBOARD
------------------------------------------
-- /webhook             GitHub sends PR events here (protected by HMAC signature)
-- /                    Dashboard: connected repositories
-- /repo/<id>           Dashboard: pull requests for one repository
-- /pr/<id>             Dashboard: review details for one pull request
-- /api/pr/<id>/rerun   Dashboard button: re-run the AI review
+VERIFLOW — FLASK APP
+---------------------
+- /login, /logout, /account     sign in, sign out, change your password
+- /admin/users                  admins create and manage accounts (see auth.py)
+- /webhook                      GitHub sends PR events here (HMAC-signed); reviews are QUEUED
+- /                             Dashboard: connected repositories
+- /repo/<id>                    Dashboard: pull requests for one repository
+- /pr/<id>                      Dashboard: review details for one pull request
+- /api/pr/<id>/rerun            Re-run button: queues a review
+- /api/jobs/<id>                Progress of a queued review
+- /health                       Uptime check for the hosting platform
 
-The review logic itself lives in review_service.py.
+Run it:
+  development   python app.py
+  production    gunicorn -c gunicorn.conf.py app:app      (with APP_ENV=production)
 """
 
-import os
-import hmac
-import threading
 import hashlib
+import hmac
 import json
-from datetime import datetime
-from flask import Flask, request, jsonify, render_template, Response, abort
-from dotenv import load_dotenv
-from sqlalchemy import func
+import logging
+import os
+import secrets
+from datetime import datetime, timedelta
 
-from database import db, ensure_schema
-from models import Repository, PullRequest, Review, ReviewFinding
-from review_service import run_review_pipeline
+from flask import Flask, abort, g, jsonify, redirect, render_template, request
+from sqlalchemy import func, text
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-load_dotenv()
+import settings
+from logging_config import setup_logging
 
+setup_logging(settings.LOG_LEVEL)
+
+import jobs  # noqa: E402  (imported after logging is configured)
+from auth import bootstrap_admin, init_auth  # noqa: E402
+from database import db, ensure_schema  # noqa: E402
+from models import PullRequest, Repository, Review, ReviewFinding, ReviewJob  # noqa: E402
+
+log = logging.getLogger("veriflow.app")
 app = Flask(__name__)
 
-# --- Database configuration ---
-app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL")
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+# ---------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------
+if settings.IS_PRODUCTION and (not settings.SECRET_KEY or len(settings.SECRET_KEY) < 32):
+    raise RuntimeError(
+        "SECRET_KEY is missing or too short. In production it must be at least 32 random characters. "
+        'Create one with: python -c "import secrets; print(secrets.token_hex(32))"'
+    )
+if not settings.SECRET_KEY:
+    log.warning("SECRET_KEY is not set, so a temporary one is used. Everyone is signed out whenever the server restarts.")
+app.secret_key = settings.SECRET_KEY or secrets.token_hex(32)
+
+
+def _engine_options():
+    options = {
+        "pool_pre_ping": True,   # test a connection before using it (hosted databases drop idle ones)
+        "pool_recycle": 280,     # ...and replace connections before that happens
+    }
+    if not os.getenv("DATABASE_URL", "").startswith("sqlite"):
+        options.update(pool_size=10, max_overflow=10)
+    return options
+
+
+app.config.update(
+    SQLALCHEMY_DATABASE_URI=os.getenv("DATABASE_URL"),
+    SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    SQLALCHEMY_ENGINE_OPTIONS=_engine_options(),
+    SESSION_COOKIE_HTTPONLY=True,            # JavaScript can't read the login cookie
+    SESSION_COOKIE_SAMESITE="Lax",           # not sent on cross-site POSTs
+    SESSION_COOKIE_SECURE=settings.FORCE_HTTPS,  # only sent over HTTPS when HTTPS is enforced
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=settings.SESSION_HOURS),
+    MAX_CONTENT_LENGTH=10 * 1024 * 1024,     # webhook payloads are small; refuse giant bodies
+)
+
+if settings.TRUST_PROXY:
+    # A hosting platform's proxy terminates HTTPS and forwards plain HTTP to us.
+    # This makes Flask believe the X-Forwarded-* headers about the real client and scheme.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 db.init_app(app)
 
 with app.app_context():
-    db.create_all()  # only creates tables that don't exist yet
-    ensure_schema()  # adds newer columns to tables that already exist
-
-WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
-DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD")
-
-if not WEBHOOK_SECRET:
-    raise ValueError(
-        "GITHUB_WEBHOOK_SECRET is missing from .env — this must match "
-        "the secret you typed into your GitHub App's webhook settings."
-    )
-
-if not DASHBOARD_PASSWORD:
-    raise ValueError(
-        "DASHBOARD_PASSWORD is missing from .env — add any password you "
-        "like. It protects the dashboard, since ngrok makes it public."
-    )
+    db.create_all()      # creates any missing tables (users, review_jobs, ... are new in 8a)
+    ensure_schema()      # adds newer columns to tables that already exist
+    bootstrap_admin()    # first start only: create the first admin account
 
 
 # ---------------------------------------------------------------
-# Dashboard password protection (HTTP Basic Auth)
+# HTTPS and security headers
 # ---------------------------------------------------------------
-# Runs before every request. /webhook and /health are skipped:
-# GitHub can't type a password, and /webhook has its own signature
-# check instead. Your browser shows a login popup; username is
-# "admin", password is DASHBOARD_PASSWORD from .env.
 @app.before_request
-def require_dashboard_login():
-    if request.path in ("/webhook", "/health"):
+def redirect_to_https():
+    # Registered BEFORE login handling, so a password is never even asked for over plain HTTP.
+    if not settings.FORCE_HTTPS or request.is_secure or request.path in ("/health", "/webhook"):
         return None
+    return redirect(request.url.replace("http://", "https://", 1), code=301)
 
-    auth = request.authorization
-    if auth and auth.username == "admin" and hmac.compare_digest(
-        auth.password or "", DASHBOARD_PASSWORD
-    ):
-        return None
 
-    return Response(
-        "Login required.", 401,
-        {"WWW-Authenticate": 'Basic realm="VeriFlow"'},
+init_auth(app)  # login gate + CSRF protection + account pages
+
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+    "base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+)
+
+
+@app.after_request
+def add_security_headers(response):
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")        # browsers must not guess file types
+    headers.setdefault("X-Frame-Options", "DENY")                  # nobody may embed this site in a frame
+    headers.setdefault("Referrer-Policy", "same-origin")
+    headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)  # only our own scripts/styles run
+    if settings.FORCE_HTTPS:
+        headers.setdefault("Strict-Transport-Security", "max-age=31536000")  # "always use HTTPS" for a year
+    if not request.path.startswith("/static/") and request.path != "/health":
+        headers["Cache-Control"] = "no-store"                      # private pages aren't cached by browsers
+    return response
+
+
+# ---------------------------------------------------------------
+# GitHub webhook: verify, then QUEUE the review and answer immediately
+# ---------------------------------------------------------------
+WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET")
+if not WEBHOOK_SECRET:
+    raise RuntimeError(
+        "GITHUB_WEBHOOK_SECRET is missing from .env. It must match the secret "
+        "in your GitHub App's webhook settings."
     )
 
 
-# ---------------------------------------------------------------
-# Webhook (unchanged behavior, much shorter now)
-# ---------------------------------------------------------------
 def verify_signature(payload_body, signature_header):
     if signature_header is None:
         return False
-
-    expected_signature = "sha256=" + hmac.new(
-        key=WEBHOOK_SECRET.encode("utf-8"),
-        msg=payload_body,
-        digestmod=hashlib.sha256,
-    ).hexdigest()
-
-    return hmac.compare_digest(expected_signature, signature_header)
-
-
-def _review_in_background(**review_args):
-    """
-    Runs a review on a separate thread so the webhook can answer GitHub
-    immediately (GitHub gives up on deliveries that take ~10 seconds).
-    A background thread has no Flask app context by default, and the
-    database needs one, so we open one here.
-    """
-    with app.app_context():
-        try:
-            result = run_review_pipeline(**review_args)
-            print(f">> {result['message']}")
-        except Exception as e:
-            print(f">> Background review crashed: {e}")
+    expected = "sha256=" + hmac.new(WEBHOOK_SECRET.encode("utf-8"), payload_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header)
 
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    signature_header = request.headers.get("X-Hub-Signature-256")
-    payload_body = request.get_data()
-
-    if not verify_signature(payload_body, signature_header):
+    if not verify_signature(request.get_data(), request.headers.get("X-Hub-Signature-256")):
+        log.warning("webhook rejected: bad signature ip=%s", request.remote_addr)
         return jsonify({"error": "Invalid signature"}), 401
 
-    event_type = request.headers.get("X-GitHub-Event")
-    payload = request.get_json()
+    event = request.headers.get("X-GitHub-Event")
+    delivery_id = request.headers.get("X-GitHub-Delivery")
+    payload = request.get_json(silent=True) or {}
 
-    print(f"\n{'=' * 60}")
-    print(f"Received GitHub event: {event_type}")
-    print(f"{'=' * 60}")
+    if event == "ping":
+        log.info("webhook ping received delivery=%s", delivery_id)
+        return jsonify({"status": "pong"}), 200
+    if event != "pull_request":
+        log.info("webhook ignored event=%s delivery=%s", event, delivery_id)
+        return jsonify({"status": "ignored"}), 200
 
-    if event_type == "pull_request":
-        action = payload.get("action")
-        pr = payload.get("pull_request", {})
-        repo = payload.get("repository", {})
+    action = payload.get("action")
+    pr = payload.get("pull_request") or {}
+    repo = payload.get("repository") or {}
+    owner = (repo.get("owner") or {}).get("login")
+    repo_name = repo.get("name")
+    pr_number = pr.get("number")
+    installation_id = (payload.get("installation") or {}).get("id")
+    log.info("webhook pull_request action=%s repo=%s/%s pr=%s delivery=%s", action, owner, repo_name, pr_number, delivery_id)
 
-        print(f"Action: {action}")
-        print(f"Repo: {repo.get('full_name')}")
-        print(f"PR #{pr.get('number')}: {pr.get('title')}")
-        print(f"Author: {pr.get('user', {}).get('login')}")
+    if action not in ("opened", "synchronize"):
+        return jsonify({"status": f"ignored action {action}"}), 200
+    if not (owner and repo_name and pr_number and installation_id):
+        log.warning("webhook payload is missing required fields delivery=%s", delivery_id)
+        return jsonify({"error": "Incomplete payload"}), 400
 
-        if action in ("opened", "synchronize"):
-            print(">> Review queued — running in the background.")
-            threading.Thread(
-                target=_review_in_background,
-                kwargs=dict(
-                    owner=repo.get("owner", {}).get("login"),
-                    repo_name=repo.get("name"),
-                    installation_id=payload.get("installation", {}).get("id"),
-                    pr_number=pr.get("number"),
-                    pr_title=pr.get("title"),
-                    pr_author=pr.get("user", {}).get("login"),
-                    post_to_github=True,
-                ),
-                daemon=True,
-            ).start()
-        else:
-            print(f">> Ignoring action '{action}' for now.")
-    else:
-        print("Not a pull_request event — ignoring.")
-        print(json.dumps(payload, indent=2)[:500])
-
-    # Answer right away: the review itself continues in the background.
-    return jsonify({"status": "received"}), 200
+    job, created = jobs.enqueue_review(
+        source="webhook", owner=owner, repo_name=repo_name, installation_id=installation_id,
+        pr_number=pr_number, pr_title=(pr.get("title") or "")[:500],
+        pr_author=(pr.get("user") or {}).get("login"), post_to_github=True, delivery_id=delivery_id,
+    )
+    jobs.start_worker(app)  # no-op if the worker thread is already running
+    log.info("review %s job=%s", "queued" if created else "already queued (merged into existing job)", job.id)
+    return jsonify({"status": "queued" if created else "already queued", "job_id": job.id}), 200
 
 
 # ---------------------------------------------------------------
@@ -327,7 +351,7 @@ def review_page(pr_id):
 
 
 # ---------------------------------------------------------------
-# API used by the dashboard's "Re-run Review" button (via fetch)
+# Re-run button and progress (the review itself runs in the background worker)
 # ---------------------------------------------------------------
 @app.route("/api/pr/<int:pr_id>/rerun", methods=["POST"])
 def rerun_review(pr_id):
@@ -336,25 +360,43 @@ def rerun_review(pr_id):
         return jsonify({"ok": False, "message": "Pull request not found."}), 404
 
     repo = pr.repository
-    result = run_review_pipeline(
-        owner=repo.owner,
-        repo_name=repo.name,
-        installation_id=repo.installation_id,
-        pr_number=pr.pr_number,
-        pr_title=pr.title,
-        pr_author=pr.author,
+    job, created = jobs.enqueue_review(
+        source="rerun", owner=repo.owner, repo_name=repo.name, installation_id=repo.installation_id,
+        pr_number=pr.pr_number, pr_title=pr.title, pr_author=pr.author,
         post_to_github=False,  # dashboard re-runs don't spam the PR
+        requested_by=g.user.username,
     )
-    return jsonify(result), (200 if result["ok"] else 502)
+    jobs.start_worker(app)
+    payload = jobs.job_status_payload(job)
+    payload["created"] = created
+    return jsonify(payload), 202
+
+
+@app.route("/api/jobs/<int:job_id>", methods=["GET"])
+def job_status(job_id):
+    job = db.session.get(ReviewJob, job_id)
+    if job is None:
+        return jsonify({"ok": False, "status": "failed", "message": "Review job not found."}), 404
+    return jsonify(jobs.job_status_payload(job))
 
 
 @app.route("/health", methods=["GET"])
 def health_check():
-    return "Webhook server is running."
+    try:
+        db.session.execute(text("SELECT 1"))
+    except Exception:
+        log.exception("health check: database unreachable")
+        return jsonify({"status": "database unavailable"}), 503
+    return jsonify({"status": "ok", "worker": "running" if jobs.worker_alive() else "stopped"}), 200
 
 
 if __name__ == "__main__":
-    # macOS reserves port 5000 for AirPlay Receiver, which answers
-    # requests with "403 Forbidden" before they ever reach Flask.
-    # 5001 avoids the clash. Override with PORT in .env if needed.
-    app.run(port=int(os.getenv("PORT", "5001")), debug=True)
+    debug = os.getenv("FLASK_DEBUG") == "1"
+    if debug:
+        log.warning("FLASK_DEBUG=1: the debugger lets anyone who can reach this server run code. "
+                    "Never use it while tunnelled with ngrok or hosted.")
+    # With the reloader on, this file runs twice; only the child process should start the worker
+    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        jobs.start_worker(app)
+    # macOS reserves port 5000 for AirPlay Receiver, so we default to 5001.
+    app.run(port=int(os.getenv("PORT", "5001")), debug=debug, use_reloader=debug)

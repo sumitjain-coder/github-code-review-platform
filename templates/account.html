@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Account · VeriFlow{% endblock %}
+
+{% block content %}
+<div class="card auth-card">
+  {% if forced %}
+    <h1>Choose a new password</h1>
+    <p class="muted">You signed in with a temporary password. Pick your own to continue.</p>
+  {% else %}
+    <h1>Your account</h1>
+    <p class="muted">Signed in as <strong>{{ current_user.username }}</strong> ({{ current_user.role }}).</p>
+  {% endif %}
+
+  {% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
+
+  <form class="form" method="post" action="{{ url_for('auth.account') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+    <label for="current_password">{% if forced %}Temporary password{% else %}Current password{% endif %}</label>
+    <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+
+    <label for="new_password">New password</label>
+    <input id="new_password" name="new_password" type="password" autocomplete="new-password"
+           minlength="{{ min_password_length }}" required>
+    <p class="muted small field-hint">At least {{ min_password_length }} characters. A few random words work well.</p>
+
+    <label for="confirm_password">Repeat the new password</label>
+    <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
+
+    <button type="submit" class="btn btn-block">Update password</button>
+  </form>
+
+  {% if not forced %}
+    <p class="muted small">Changing your password signs you out on every other device.</p>
+  {% endif %}
+</div>
+{% endblock %}

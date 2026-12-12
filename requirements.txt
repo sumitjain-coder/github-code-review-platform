@@ -1,9 +1,9 @@
-google-genai
-python-dotenv
-Flask
-PyJWT
-cryptography
-requests
+Flask>=3.0
 Flask-SQLAlchemy
 PyMySQL
-Flask==3.0.3
+python-dotenv
+requests
+PyJWT
+cryptography
+google-genai
+gunicorn
